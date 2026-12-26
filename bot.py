@@ -245,6 +245,43 @@ intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix='!', intents=intents)
 
+# --- Muted servers ---
+# The bot stays in these servers and keeps their timers (and any overview mirror in
+# another server) up to date, but never posts a message in any of their channels.
+# Slash commands still work there; their replies are visible only to the person who
+# used them. To unmute a server, remove its ID here and restart the bot.
+MUTED_GUILD_IDS: set[int] = {
+    1043210286854840450,  # Blues Alliance
+}
+
+
+def is_guild_muted(guild_id: Optional[int]) -> bool:
+    return guild_id in MUTED_GUILD_IDS
+
+
+class GuildMutedError(discord.Forbidden):
+    """Raised instead of posting in a muted server. It is a discord.Forbidden, so
+    every caller handles it exactly like a missing Send Messages permission."""
+    def __init__(self, guild_id: int):
+        Exception.__init__(self, f"server {guild_id} is muted")
+        self.response = None  # type: ignore[assignment]
+        self.status = 403
+        self.code = 50013
+        self.text = "server is muted"
+
+
+_original_send = discord.abc.Messageable.send
+
+
+async def _send_unless_muted(self, *args, **kwargs):
+    # Safety net: every channel message the bot posts passes through here.
+    if isinstance(self, (discord.abc.GuildChannel, discord.Thread)) and is_guild_muted(self.guild.id):
+        raise GuildMutedError(self.guild.id)
+    return await _original_send(self, *args, **kwargs)
+
+
+discord.abc.Messageable.send = _send_unless_muted  # type: ignore[method-assign]
+
 # --- Discord logging (warnings + errors to a dedicated channel) ---
 LOG_CHANNEL_ID = 1534286573858852975
 _log_last_sent = {}  # message-hash -> last-sent monotonic time, for dedupe/flood control
@@ -510,7 +547,7 @@ async def send_tod_report(guild_id: Optional[int], embed: discord.Embed, history
     the overview channel and never inline as a command reply. Every path that
     records a ToD (slash command and both buttons) must post through here so the
     destination can't drift apart again. Returns True if the report was posted."""
-    if guild_id is None:
+    if guild_id is None or is_guild_muted(guild_id):
         return False
     conn = db_connect()
     row = conn.cursor().execute(
@@ -1007,7 +1044,7 @@ class PublicBossTimerView(ui.View):
 
 
 async def post_or_update_public_overview(guild_id: Optional[int]) -> None:
-    if guild_id is None:
+    if guild_id is None or is_guild_muted(guild_id):
         return
     conn = db_connect()
     row = conn.cursor().execute(
@@ -1093,6 +1130,8 @@ async def post_or_update_overview(guild_id: Optional[int]) -> None:
     timer_channel_id, overview_message_id = row
     embed = await build_overview_embed(guild_id)
     await post_or_update_overview_mirrors(guild_id)
+    if is_guild_muted(guild_id):
+        return  # mirrors in other servers stay live; nothing is posted here
 
     # Build the button view for this server's bosses
     boss_entries: list[tuple[str, str, Optional[str]]] = [
@@ -2094,6 +2133,8 @@ async def officer_warning_loop():
     servers = cur.execute("SELECT server_id, timer_channel_id FROM servers WHERE timer_channel_id IS NOT NULL").fetchall()
     plan = []  # list of dicts describing Discord actions to take
     for server_id, timer_channel_id in servers:
+        if is_guild_muted(server_id):
+            continue
         timers = {r[0]: r for r in cur.execute("SELECT boss_key, tod_time, start_time, duration_hours FROM timer_states WHERE server_id = ?", (server_id,)).fetchall()}
         warnings = {r[0]: r for r in cur.execute("SELECT boss_key, message_id, warned_start, phase, tod_at_post FROM officer_warnings WHERE server_id = ?", (server_id,)).fetchall()}
         for boss_key, trow in timers.items():
@@ -2174,6 +2215,8 @@ async def public_warning_loop():
     servers = cur.execute("SELECT server_id, public_channel_id FROM servers WHERE public_channel_id IS NOT NULL").fetchall()
     plan = []
     for server_id, public_channel_id in servers:
+        if is_guild_muted(server_id):
+            continue
         # Candidates = the always-public bosses, any boss manually called out, and any
         # boss that currently has a public warning posted (so it can be cleaned up).
         candidates = set(PUBLIC_OVERVIEW_BOSSES)
@@ -2326,7 +2369,7 @@ async def verify_warning_loop():
         expired = (now - flagged) > timedelta(hours=VERIFY_WINDOW_HOURS)
         if resolved or expired:
             to_drop.append((server_id, boss_key, channel_id, message_id))
-        elif not message_id and channel_id:
+        elif not message_id and channel_id and not is_guild_muted(server_id):
             to_post.append((server_id, boss_key, channel_id, flagged))
 
     writes = []
